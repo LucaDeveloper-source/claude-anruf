@@ -1,0 +1,16 @@
+{
+  "name": "claude-anruf",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Claude ruft dich an: Twilio ConversationRelay + Claude API, läuft auf Render",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
