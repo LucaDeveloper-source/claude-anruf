@@ -1,5 +1,6 @@
 // Claude-Anruf: Claude ruft dich an (oder du rufst Claude an).
-// Twilio ConversationRelay (Sprache <-> Text) + Anthropic Claude API (das Gehirn).
+// Twilio ConversationRelay (Sprache <-> Text) + KI als Gehirn:
+// Claude (Anthropic API, Guthaben nötig) oder gratis über Groq (Free Tier).
 // Läuft auf Render (oder jedem anderen Node-Server). Einzige Abhängigkeit: "ws".
 'use strict';
 
@@ -11,6 +12,7 @@ const { WebSocketServer } = require('ws');
 const env = process.env;
 const PORT = env.PORT || 3000;
 const ANTHROPIC_API_KEY = env.ANTHROPIC_API_KEY || '';
+const GROQ_API_KEY = env.GROQ_API_KEY || ''; // Gratis-Alternative: console.groq.com
 const TWILIO_ACCOUNT_SID = env.TWILIO_ACCOUNT_SID || '';
 const TWILIO_AUTH_TOKEN = env.TWILIO_AUTH_TOKEN || '';
 const TWILIO_NUMBER = (env.TWILIO_NUMBER || '').replace(/\s/g, ''); // deine Twilio-Nummer, z. B. +15551234567
@@ -20,12 +22,17 @@ const MEINE_NUMMER = (env.MEINE_NUMMER || '').replace(/\s/g, ''); // deine Handy
 const ABSENDER = (env.ABSENDER || '').replace(/\s/g, '');
 const GEHEIMWORT = env.GEHEIMWORT || ''; // schützt deinen Anruf-Link
 const NAME = env.NAME || 'Luca';
-const MODEL = env.MODEL || 'claude-haiku-5-5';
+// Welche KI? Automatisch: Claude, wenn ANTHROPIC_API_KEY gesetzt ist, sonst Groq. Mit KI=claude oder KI=groq erzwingen.
+const KI = (env.KI || (ANTHROPIC_API_KEY ? 'claude' : GROQ_API_KEY ? 'groq' : 'claude')).toLowerCase() === 'groq' ? 'groq' : 'claude';
+const MODEL = env.MODEL || (KI === 'groq' ? 'openai/gpt-oss-120b' : 'claude-haiku-5-5');
+const KI_NAME = env.KI_NAME || (KI === 'claude' ? 'Claude' : 'dein KI-Assistent');
+const MAX_VERLAUF = 24; // so viele letzte Nachrichten bekommt die KI mit (spart Tokens und Gratis-Limit)
 const VOICE = env.VOICE || ''; // optional: ElevenLabs-Stimmen-ID, leer = deutsche Standardstimme
 const MAX_MINUTEN = Number(env.MAX_MINUTEN || 30); // Sicherheitslimit pro Anruf
 const ALLE_ANRUFER = (env.ALLE_ANRUFER || '').toLowerCase() === 'ja';
 // Nur für Tests überschreibbar:
 const ANTHROPIC_URL = env.ANTHROPIC_URL || 'https://api.anthropic.com/v1/messages';
+const GROQ_URL = env.GROQ_URL || 'https://api.groq.com/openai/v1/chat/completions';
 const TWILIO_API = env.TWILIO_API || 'https://api.twilio.com';
 
 // ---------- Kleine Helfer ----------
@@ -105,7 +112,7 @@ function twilioSignaturOk(req, params) {
 
 // ---------- TwiML für ConversationRelay ----------
 function begruessung(mitFrage) {
-  return `Hallo ${NAME}, hier ist Claude.` + (mitFrage ? ' Worum geht es?' : '');
+  return `Hallo ${NAME}, hier ist ${KI_NAME}.` + (mitFrage ? ' Worum geht es?' : '');
 }
 
 function relayTwiml(basis, ticket, gruss) {
@@ -159,7 +166,35 @@ async function rufeAn(basis, auftrag) {
   return daten.sid;
 }
 
-// ---------- Claude: Antwort streamen ----------
+// ---------- KI: Antwort streamen ----------
+function apiFehler(wer, status, text) {
+  const e = new Error(`${wer} ${status}: ${String(text).slice(0, 300)}`);
+  e.status = status;
+  return e;
+}
+
+// Liest einen Server-Sent-Events-Stream und liefert jedes "data:"-JSON einzeln.
+async function* sseDaten(res) {
+  const decoder = new TextDecoder();
+  let puffer = '';
+  for await (const stueck of res.body) {
+    puffer += decoder.decode(stueck, { stream: true });
+    let i;
+    while ((i = puffer.indexOf('\n')) >= 0) {
+      const zeile = puffer.slice(0, i).trim();
+      puffer = puffer.slice(i + 1);
+      if (!zeile.startsWith('data:')) continue;
+      const daten = zeile.slice(5).trim();
+      if (daten === '[DONE]') return;
+      try {
+        yield JSON.parse(daten);
+      } catch {
+        /* unvollständige Zeile ignorieren */
+      }
+    }
+  }
+}
+
 async function* claudeStream(messages, system, signal) {
   const res = await fetch(ANTHROPIC_URL, {
     method: 'POST',
@@ -171,29 +206,48 @@ async function* claudeStream(messages, system, signal) {
     },
     body: JSON.stringify({ model: MODEL, max_tokens: 500, system, messages, stream: true }),
   });
-  if (!res.ok) {
-    const t = await res.text().catch(() => '');
-    throw new Error(`Claude-API ${res.status}: ${t.slice(0, 300)}`);
+  if (!res.ok) throw apiFehler('Claude-API', res.status, await res.text().catch(() => ''));
+  for await (const ev of sseDaten(res)) {
+    if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') yield ev.delta.text;
+    else if (ev.type === 'error') throw apiFehler('Claude-API', 'Stream', (ev.error && ev.error.message) || 'Fehler');
   }
-  const decoder = new TextDecoder();
-  let puffer = '';
-  for await (const stueck of res.body) {
-    puffer += decoder.decode(stueck, { stream: true });
-    let i;
-    while ((i = puffer.indexOf('\n')) >= 0) {
-      const zeile = puffer.slice(0, i).trim();
-      puffer = puffer.slice(i + 1);
-      if (!zeile.startsWith('data:')) continue;
-      let ev;
-      try {
-        ev = JSON.parse(zeile.slice(5).trim());
-      } catch {
-        continue;
-      }
-      if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') yield ev.delta.text;
-      else if (ev.type === 'error') throw new Error('Claude-API: ' + ((ev.error && ev.error.message) || 'Fehler'));
-    }
+}
+
+// Groq (gratis) spricht das OpenAI-Format.
+async function* groqStream(messages, system, signal) {
+  const body = {
+    model: MODEL,
+    stream: true,
+    max_completion_tokens: 800,
+    messages: [{ role: 'system', content: system }, ...messages],
+  };
+  if (/gpt-oss/.test(MODEL)) {
+    body.reasoning_effort = 'low'; // schneller antworten
+    body.include_reasoning = false; // Denkschritte nicht mitschicken
   }
+  const res = await fetch(GROQ_URL, {
+    method: 'POST',
+    signal,
+    headers: { Authorization: `Bearer ${GROQ_API_KEY}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw apiFehler('Groq-API', res.status, await res.text().catch(() => ''));
+  for await (const ev of sseDaten(res)) {
+    if (ev.error) throw apiFehler('Groq-API', 'Stream', ev.error.message || 'Fehler');
+    const text = ev.choices && ev.choices[0] && ev.choices[0].delta && ev.choices[0].delta.content;
+    if (text) yield text;
+  }
+}
+
+function kiStream(messages, system, signal) {
+  return KI === 'groq' ? groqStream(messages, system, signal) : claudeStream(messages, system, signal);
+}
+
+// Nur die letzten Nachrichten mitschicken; der Verlauf muss mit "user" anfangen.
+function kurzerVerlauf(verlauf) {
+  const v = verlauf.slice(-MAX_VERLAUF).map((m) => ({ ...m }));
+  while (v.length > 1 && v[0].role !== 'user') v.shift();
+  return v;
 }
 
 function systemPrompt(auftrag) {
@@ -204,7 +258,8 @@ function systemPrompt(auftrag) {
     month: 'long',
     year: 'numeric',
   });
-  let p = `Du bist Claude und telefonierst gerade mit ${NAME}. Alles, was du schreibst, wird ihm am Telefon vorgelesen. Heute ist ${datum}.
+  const wer = KI === 'claude' ? 'Claude, eine KI von Anthropic,' : 'ein KI-Assistent';
+  let p = `Du bist ${wer} und telefonierst gerade mit ${NAME}. Alles, was du schreibst, wird ihm am Telefon vorgelesen. Heute ist ${datum}.
 
 So sprichst du:
 - Deutsch, locker, freundlich und direkt, wie ein Kumpel, der sich auskennt.
@@ -223,7 +278,7 @@ Wenn ${NAME} sich verabschiedet, verabschiede dich kurz. Auflegen tut er selbst.
     p += `
 
 Grund für diesen Anruf (das hat ${NAME} vorher eingetippt): ${auftrag}
-Du hast ihn schon mit "Hallo ${NAME}, hier ist Claude." begrüßt. Sag jetzt in einem Satz, worum es geht, und fang mit dem ersten Schritt an.`;
+Du hast ihn schon mit "${begruessung(false)}" begrüßt. Sag jetzt in einem Satz, worum es geht, und fang mit dem ersten Schritt an.`;
   }
   return p;
 }
@@ -264,8 +319,8 @@ async function antworte(s) {
   const lauf = { controller: new AbortController(), text: '' };
   s.aktuell = lauf;
   try {
-    const verlauf = s.verlauf.map((m) => ({ ...m }));
-    for await (const stueck of claudeStream(verlauf, systemPrompt(s.auftrag), lauf.controller.signal)) {
+    const verlauf = kurzerVerlauf(s.verlauf);
+    for await (const stueck of kiStream(verlauf, systemPrompt(s.auftrag), lauf.controller.signal)) {
       if (s.aktuell !== lauf) return;
       const sauber = stueck.replace(/[*#_`~|>]/g, '');
       lauf.text += sauber;
@@ -276,11 +331,14 @@ async function antworte(s) {
     sende(s, { type: 'text', token: '', last: true });
     s.aktuell = null;
     merke(s, 'assistant', lauf.text);
-    log(`[${s.callSid}] Claude:`, lauf.text.slice(0, 200));
+    log(`[${s.callSid}] KI:`, lauf.text.slice(0, 200));
   } catch (e) {
     if (s.aktuell !== lauf) return; // absichtlich abgebrochen (Unterbrechung)
     log(`[${s.callSid}] Fehler:`, e.message);
-    const sorry = 'Sorry, da hat bei mir gerade etwas nicht geklappt. Sag es bitte nochmal.';
+    const sorry =
+      e.status === 429
+        ? 'Sorry, das Gratis-Limit ist gerade erreicht. Warte eine Minute und sag es dann nochmal.'
+        : 'Sorry, da hat bei mir gerade etwas nicht geklappt. Sag es bitte nochmal.';
     sende(s, { type: 'text', token: (lauf.text ? ' ' : '') + sorry, last: true });
     s.aktuell = null;
     merke(s, 'assistant', lauf.text + ' ' + sorry);
@@ -340,7 +398,7 @@ button{width:100%;margin-top:14px;padding:16px;font:inherit;font-weight:600;font
 
 function checkliste() {
   const punkte = [
-    ['ANTHROPIC_API_KEY', !!ANTHROPIC_API_KEY],
+    KI === 'groq' ? ['GROQ_API_KEY', !!GROQ_API_KEY] : ['ANTHROPIC_API_KEY', !!ANTHROPIC_API_KEY],
     ['TWILIO_ACCOUNT_SID', !!TWILIO_ACCOUNT_SID],
     ['TWILIO_AUTH_TOKEN', !!TWILIO_AUTH_TOKEN],
     ['TWILIO_NUMBER', /^\+\d{6,15}$/.test(TWILIO_NUMBER)],
@@ -354,14 +412,14 @@ function checkliste() {
 function formular(key, hinweis) {
   return seite(
     'Claude anrufen',
-    `<h1>Claude ruft dich an</h1>
+    `<h1>${html(KI_NAME === 'Claude' ? 'Claude' : 'Deine KI')} ruft dich an</h1>
 ${hinweis || ''}
 <form method="post" action="/anrufen?key=${encodeURIComponent(key)}">
 <label for="a">Worum soll es gehen? <small>(optional)</small></label>
 <textarea id="a" name="auftrag" placeholder="z. B. Erklär mir Schritt für Schritt, wie ich meinen Drucker mit dem WLAN verbinde."></textarea>
 <button type="submit">Jetzt anrufen</button>
 </form>
-<div class="box"><small>Einstellungen:</small>${checkliste()}<small>Modell: ${html(MODEL)}</small></div>`
+<div class="box"><small>Einstellungen:</small>${checkliste()}<small>KI: ${KI === 'groq' ? 'Groq (gratis)' : 'Claude'} · Modell: ${html(MODEL)}</small></div>`
   );
 }
 
@@ -395,7 +453,7 @@ const server = http.createServer(async (req, res) => {
           res,
           200,
           'text/html',
-          formular(key, `<div class="box ok"><b>Dein Telefon klingelt gleich.</b><br><small>Geh ran, Claude meldet sich.</small></div>`)
+          formular(key, `<div class="box ok"><b>Dein Telefon klingelt gleich.</b><br><small>Geh ran, ${html(KI_NAME)} meldet sich.</small></div>`)
         );
       } catch (e) {
         log('Anruf fehlgeschlagen:', e.message);
@@ -460,4 +518,4 @@ server.on('upgrade', (req, socket, head) => {
   });
 });
 
-server.listen(PORT, () => log(`Claude-Anruf läuft auf Port ${PORT} (Modell: ${MODEL})`));
+server.listen(PORT, () => log(`Claude-Anruf läuft auf Port ${PORT} (KI: ${KI}, Modell: ${MODEL})`));
